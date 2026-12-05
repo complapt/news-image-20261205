@@ -34,11 +34,16 @@ SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 def _chunk(data, offset):
     """Split one PNG chunk at offset into (type, payload, crc, next_offset)."""
+    if offset + 8 > len(data):
+        raise ValueError("entry.png is truncated inside a chunk header")
     size = int.from_bytes(data[offset:offset + 4], "big")
+    end = offset + 12 + size
+    if end > len(data):
+        raise ValueError("entry.png is truncated inside a chunk payload")
     kind = data[offset + 4:offset + 8]
     payload = data[offset + 8:offset + 8 + size]
-    crc = int.from_bytes(data[offset + 8 + size:offset + 12 + size], "big")
-    return kind, payload, crc, offset + 12 + size
+    crc = int.from_bytes(data[offset + 8 + size:end], "big")
+    return kind, payload, crc, end
 
 
 def verify(path):
@@ -48,20 +53,38 @@ def verify(path):
         raise ValueError(f"entry.png is {len(raw)} bytes, over the 1 MiB limit")
     if raw[:8] != SIGNATURE:
         raise ValueError("entry.png does not start with the PNG signature")
-    kind, payload, crc, nxt = _chunk(raw, 8)
-    if kind != b"IHDR" or len(payload) != 13:
-        raise ValueError("entry.png has no IHDR chunk where one belongs")
-    if zlib.crc32(b"IHDR" + payload) & 0xFFFFFFFF != crc:
-        raise ValueError("entry.png IHDR chunk fails its CRC check")
-    width = int.from_bytes(payload[0:4], "big")
-    height = int.from_bytes(payload[4:8], "big")
-    if (width, height) != WANT:
-        raise ValueError(f"entry.png is {width}x{height}, expected 1024x1024")
-    kind, _payload, crc, _nxt = _chunk(raw, len(raw) - 12)
-    if kind != b"IEND" or crc != (zlib.crc32(b"IEND") & 0xFFFFFFFF):
-        raise ValueError("entry.png does not end with a valid IEND trailer")
-    return {"bytes": len(raw), "width": width, "height": height,
-            "sha256": hashlib.sha256(raw).hexdigest()}
+    offset = 8
+    width = height = None
+    saw_idat = False
+    while offset < len(raw):
+        kind, payload, crc, nxt = _chunk(raw, offset)
+        if zlib.crc32(kind + payload) & 0xFFFFFFFF != crc:
+            raise ValueError(
+                "entry.png %s chunk fails its CRC check"
+                % kind.decode("latin-1"))
+        if offset == 8 and kind != b"IHDR":
+            raise ValueError("entry.png has no IHDR chunk where one belongs")
+        if kind == b"IHDR":
+            if offset != 8 or len(payload) != 13:
+                raise ValueError("entry.png IHDR chunk is misplaced or malformed")
+            width = int.from_bytes(payload[0:4], "big")
+            height = int.from_bytes(payload[4:8], "big")
+            if (width, height) != WANT:
+                raise ValueError(
+                    f"entry.png is {width}x{height}, expected 1024x1024")
+        elif kind == b"IDAT":
+            saw_idat = True
+        elif kind == b"IEND":
+            if len(payload) != 0:
+                raise ValueError("entry.png IEND chunk carries a payload")
+            if nxt != len(raw):
+                raise ValueError("entry.png has trailing bytes after IEND")
+            if not saw_idat:
+                raise ValueError("entry.png has no image data (IDAT) chunk")
+            return {"bytes": len(raw), "width": width, "height": height,
+                    "sha256": hashlib.sha256(raw).hexdigest()}
+        offset = nxt
+    raise ValueError("entry.png has no IEND trailer")
 
 
 def main():
